@@ -12,6 +12,7 @@ import texts
 from loader import db, fernet, SEMAPHORE, ADMIN_ID, RICH_MESSAGES
 from utils import (
     user_can_call, track_activity, process_referral_reward, answer_long, answer_rich, edit_rich,
+    nz_error_text,
 )
 from textutils import CAPTION_LIMIT
 from keyboards import (
@@ -89,7 +90,7 @@ async def get_diary(message: Message, state: FSMContext):
         except Exception:
             logger.exception("Failed to get diary for user_id=%s", user_id)
             await message.answer(
-                "❌ Сталася помилка. Спробуйте пізніше.",
+                await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."),
                 reply_markup=kb_retry
             )
     else:
@@ -150,7 +151,7 @@ async def homework_cmd(message: Message, state: FSMContext):
 
     except Exception:
         logger.exception("Failed to get homework for user_id=%s", user_id)
-        await message.answer("❌ Не вдалося отримати ДЗ. Спробуйте ще раз пізніше.", reply_markup=kb_retry)
+        await message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте ще раз пізніше."), reply_markup=kb_retry)
 
 
 @router.message(Command('news'))
@@ -200,7 +201,7 @@ async def news_command(message: Message, state: FSMContext):
         )
     except Exception:
         logger.exception("Failed to get news for user_id=%s", user_id)
-        await message.answer("❌ Не вдалося отримати новини. Спробуйте пізніше.", reply_markup=kb_retry)
+        await message.answer(await nz_error_text("❌ Не вдалося отримати новини. Спробуйте пізніше."), reply_markup=kb_retry)
 
 
 def _no_grades_note(text: str) -> str:
@@ -372,7 +373,7 @@ async def get_grades(message: Message, state: FSMContext):
     except Exception:
         logger.exception("Failed to get grades for user_id=%s", user_id)
         await message.answer(
-            "❌ Сталася помилка. Спробуйте пізніше.",
+            await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."),
             reply_markup=kb_retry
         )
 
@@ -478,7 +479,7 @@ async def diary_day_selected(callback: CallbackQuery):
 
     except Exception:
         logger.exception("Failed to get diary day for user_id=%s day=%s", user_id, day)
-        await callback.message.answer("❌ Не вдалося отримати розклад. Спробуйте пізніше.")
+        await callback.message.answer(await nz_error_text("❌ Не вдалося отримати розклад. Спробуйте пізніше."))
         return
 
     keyboard = await keyboard_diary(day)
@@ -527,7 +528,7 @@ async def diary_hw_selected(callback: CallbackQuery):
 
     except Exception:
         logger.exception("Failed to get homework day for user_id=%s day=%s", user_id, day)
-        await callback.message.answer("❌ Не вдалося отримати ДЗ. Спробуйте пізніше.")
+        await callback.message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте пізніше."))
         return
 
     # Отримуємо чисту клавіатуру навігації

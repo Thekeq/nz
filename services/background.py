@@ -10,12 +10,12 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedIn
 from loader import (db, SEMAPHORE, SENT_REMINDERS, WRAPPED_CACHE, HW_AI_CACHE,
     USER_LAST_CALL, KYIV_TZ, fernet, BOT_USERNAME
 )
-from services.diarynz import (cleanup_session_cache, clear_grade_statement_cache,
+from services.diarynz import (cleanup_session_cache, clear_grade_statement_cache, nz_blocked,
     get_diary_schedule, get_grade_events, get_diary_homework, get_homework_events,
     get_diary_grades
 )
 from services.digest import has_lessons, has_conf_link, build_digest_text, is_school_time
-from utils import safe_send, REF_REWARD_INVITES
+from utils import safe_send, alert_nz_blocked, REF_REWARD_INVITES
 from services.drawer import draw_wrapped
 import gc
 
@@ -63,6 +63,11 @@ async def check_lessons():
         # будив усіх користувачів цілодобово, включно з канікулами й ніччю
         if not is_school_time(datetime.datetime.now(KYIV_TZ)):
             await asyncio.sleep(IDLE_SLEEP_SEC)
+            continue
+
+        if nz_blocked():
+            await alert_nz_blocked()
+            await sleep_to_next_minute()
             continue
 
         users = db.get_users_with_notify()
@@ -141,8 +146,15 @@ async def _check_lessons_nz(user_id: int, login: str, enc_password: str):
 
 async def check_grades():
     while True:
+        if nz_blocked():
+            await alert_nz_blocked()
+            await asyncio.sleep(60 * 10)
+            continue
+
         users = db.get_users_with_grades_notify()  # (user_id, login, enc_password, notify_self)
         for user_id, login, enc_password, notify_self in users:
+            if nz_blocked():
+                break
             try:
                 vip_flag, expires = db.get_vip_status(user_id)
                 now_ts = int(time.time())
@@ -380,6 +392,11 @@ async def morning_digest_task():
             if today.weekday() >= 5:
                 continue  # вихідні — уроків нема, не скрапимо взагалі
 
+            if nz_blocked():
+                logger.warning("Morning digest skipped: NZ.ua is blocking the bot")
+                await alert_nz_blocked()
+                continue
+
             is_monday = today.weekday() == 0
             recipients = [
                 row for row in db.get_digest_recipients(DIGEST_ACTIVE_DAYS)
@@ -411,7 +428,14 @@ async def check_homework():
             await asyncio.sleep(IDLE_SLEEP_SEC)
             continue
 
+        if nz_blocked():
+            await alert_nz_blocked()
+            await asyncio.sleep(60 * 10)
+            continue
+
         for user_id, login, enc_password in db.get_users_with_homework_notify():
+            if nz_blocked():
+                break
             try:
                 if not login or not enc_password:
                     continue

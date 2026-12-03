@@ -7,8 +7,8 @@ import texts
 from loader import db, fernet, SEMAPHORE
 from states import AuthStates
 from keyboards import kb_retry
-from services.diarynz import clear_user_session_cache, get_diary_schedule, InvalidCredentials
-from utils import process_referral_reward
+from services.diarynz import clear_user_session_cache, get_diary_schedule, InvalidCredentials, NZBlocked
+from utils import process_referral_reward, nz_error_text
 
 router = Router()
 
@@ -100,6 +100,8 @@ async def process_password(message: Message, state: FSMContext):
 
     except InvalidCredentials as e:
         await message.answer(f"❌ {e}", reply_markup=kb_retry)
+    except NZBlocked:
+        await message.answer(await nz_error_text(""), parse_mode="HTML", reply_markup=kb_retry)
     except Exception as e:
         error_text = str(e)  # Перетворюємо помилку в рядок
 

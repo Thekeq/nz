@@ -38,6 +38,36 @@ class InvalidCredentials(Exception):
     pass
 
 
+class NZBlocked(Exception):
+    """Cloudflare перед NZ.ua не пускає автоматичні запити (403 + cf-mitigated)."""
+
+
+# Запобіжник: побачили блокування — 15 хвилин узагалі не ходимо на сайт.
+# Без нього кожен юзер і кожна фонова перевірка (уроки — щохвилини!) билися
+# б у 403, а шквал запитів з однієї IP тільки продовжує блокування.
+# Після паузи перший же запит перевіряє, чи зняли блок.
+NZ_BLOCK_PAUSE = 15 * 60
+_nz_blocked_at = 0.0
+
+
+def nz_blocked() -> bool:
+    return time.time() - _nz_blocked_at < NZ_BLOCK_PAUSE
+
+
+def _raise_if_blocked(resp=None):
+    """Без resp — перевірка запобіжника перед запитом; з resp — розбір відповіді."""
+    global _nz_blocked_at
+    if resp is None:
+        if nz_blocked():
+            raise NZBlocked("NZ.ua is blocking the bot (paused)")
+        return
+    if resp.status_code == 403 and resp.headers.get("cf-mitigated"):
+        _nz_blocked_at = time.time()
+        logger.warning("NZ.ua answered 403 cf-mitigated=%s, pausing requests for %ss",
+                       resp.headers.get("cf-mitigated"), NZ_BLOCK_PAUSE)
+        raise NZBlocked("NZ.ua is blocking the bot (Cloudflare challenge)")
+
+
 LINK_PRIORITIES = [
     "meet.google.com",
     "zoom.us",
@@ -352,6 +382,7 @@ def _session_looks_authorized(soup: BeautifulSoup) -> bool:
 
 def _login_nz(scraper, login: str, password: str):
     r = scraper.get("https://nz.ua/", timeout=10)
+    _raise_if_blocked(r)
     soup = BeautifulSoup(r.text, "html.parser")
     csrf_tag = soup.find("input", {"name": "_csrf"})
     if not csrf_tag:
@@ -452,6 +483,7 @@ def _open_authorized_page(
             encrypted_cookies = fernet.encrypt(raw_cookies.encode()).decode()
             db.set_session_cookies(user_id, encrypted_cookies)
 
+    _raise_if_blocked()
     if user_id is not None and db and fernet:
         encrypted = db.get_session_cookies(user_id)
         if encrypted:
@@ -459,6 +491,7 @@ def _open_authorized_page(
                 raw_cookies = fernet.decrypt(encrypted.encode()).decode()
                 _load_cookies(scraper, raw_cookies)
                 resp = scraper.get(url, params=params, timeout=10)
+                _raise_if_blocked(resp)
                 soup = BeautifulSoup(resp.text, "html.parser")
                 if _session_looks_authorized(soup):
                     save_current_cookies(raw_cookies)
@@ -468,6 +501,9 @@ def _open_authorized_page(
                 logger.debug("Stored NZ session cookies are expired for user_id=%s", user_id)
                 _record_nz_event(db, "cookie_expired")
                 db.delete_session_cookies(user_id)
+            except NZBlocked:
+                # сесія жива, просто сайт нас не пускає — не стираємо її
+                raise
             except Exception:
                 logger.exception("Failed to reuse NZ session cookies for user_id=%s", user_id)
                 _record_nz_event(db, "cookie_error")
@@ -478,6 +514,7 @@ def _open_authorized_page(
     _login_nz(scraper, login, password)
 
     resp = scraper.get(url, params=params, timeout=10)
+    _raise_if_blocked(resp)
     soup = BeautifulSoup(resp.text, "html.parser")
     if _session_looks_authorized(soup):
         save_current_cookies()

@@ -7,6 +7,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter, TelegramF
 from aiogram.types import InputRichMessage
 from loader import ADMIN_ID, RATE_LOCK, USER_LAST_CALL, RICH_MESSAGES, db, bot
 from textutils import split_message, CAPTION_LIMIT
+from services.diarynz import nz_blocked
 
 logger = logging.getLogger(__name__)
 DEFAULT_COOLDOWN = 5
@@ -27,6 +28,40 @@ async def answer_long(message, text: str, reply_markup=None, **kwargs):
             **kwargs
         )
     return len(parts)
+
+
+NZ_BLOCKED_TEXT = (
+    "🛑 <b>NZ.ua зараз не пускає бота</b> — сайт увімкнув захист від автоматичних запитів.\n"
+    "Це не через твій акаунт і не через пароль. Ми вже розбираємось — спробуй пізніше 🙏"
+)
+NZ_ALERT_COOLDOWN = 6 * 3600
+_nz_alert_at = 0.0
+
+
+async def alert_nz_blocked():
+    """Один алерт адміну на 6 годин: щоб дізнатися раніше за юзерів, але не потонути."""
+    global _nz_alert_at
+    if time.time() - _nz_alert_at < NZ_ALERT_COOLDOWN:
+        return
+    _nz_alert_at = time.time()
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            "🛑 <b>NZ.ua відповідає 403 (Cloudflare challenge)</b>\n"
+            "Бот не може зайти на сайт. Запити на паузі по 15 хв, юзерам показуємо пояснення.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.exception("Failed to alert admin about NZ block")
+
+
+async def nz_error_text(default: str) -> str:
+    """Текст для юзера, коли запит до NZ впав: якщо сайт блокує бота — правда
+    про це замість безликого «Сталася помилка», інакше default."""
+    if not nz_blocked():
+        return default
+    await alert_nz_blocked()
+    return NZ_BLOCKED_TEXT
 
 
 async def answer_rich(message, rich_html: str | None, fallback: str, reply_markup=None,
