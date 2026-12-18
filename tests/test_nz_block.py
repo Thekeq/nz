@@ -72,7 +72,7 @@ class NZBlockBreakerTests(unittest.TestCase):
 
 @unittest.skipIf(any(_missing(m) for m in ("bs4", "curl_cffi", "requests")), "scraper deps not installed")
 class NZProxyTests(unittest.TestCase):
-    def test_nz_urls_go_through_worker_with_secret(self):
+    def test_requests_go_through_nz_proxy(self):
         import os
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -81,27 +81,25 @@ class NZProxyTests(unittest.TestCase):
 
         seen = []
 
-        class Handler(BaseHTTPRequestHandler):
+        class Proxy(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
 
             def do_GET(self):
-                seen.append((self.path, self.headers.get("x-proxy-secret")))
+                seen.append(self.path)   # через HTTP-проксі curl шле повний URL
                 self.send_response(200)
                 self.end_headers()
 
-        server = HTTPServer(("127.0.0.1", 0), Handler)
+        server = HTTPServer(("127.0.0.1", 0), Proxy)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
 
-        env = {"NZ_PROXY_URL": f"http://127.0.0.1:{server.server_port}/nz/", "GEMINI_PROXY_SECRET": "s3"}
-        with mock.patch.dict(os.environ, env):
+        with mock.patch.dict(os.environ, {"NZ_PROXY": f"http://127.0.0.1:{server.server_port}"}):
             scraper = diarynz._new_scraper()
         self.addCleanup(scraper.close)
 
-        scraper.get("https://nz.ua/schedule/diary", params={"x": "1"}, timeout=5)
-        scraper.get("https://nz.ua", timeout=5)
-        self.assertEqual(seen, [("/nz/schedule/diary?x=1", "s3"), ("/nz", "s3")])
+        scraper.get("http://nz.example/schedule/diary", timeout=5)
+        self.assertEqual(seen, ["http://nz.example/schedule/diary"])
 
 
 if __name__ == "__main__":

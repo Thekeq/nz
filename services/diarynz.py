@@ -233,30 +233,12 @@ def _with_user_session_lock(func):
 
 
 def _new_scraper():
-    # TLS/HTTP2-відбиток справжнього Chrome — Cloudflare бачить браузер, а не Python
-    # Cloudflare перед nz.ua відповідає IP дата-центру 403, тому за потреби
-    # ходимо через свій воркер (той самий, що для Gemini, шлях /nz/...).
+    # TLS/HTTP2-відбиток справжнього Chrome — Cloudflare бачить браузер, а не Python.
+    # IP дата-центру (і навіть Cloudflare Workers) nz.ua все одно відповідає
+    # 403 challenge, тому за потреби ходимо через проксі: NZ_PROXY, наприклад
+    # socks5h://127.0.0.1:40000 (Cloudflare WARP) або http://user:pass@host:port.
     # Env читаємо тут, а не при імпорті: модуль може імпортуватись раніше load_dotenv.
-    proxy = os.getenv("NZ_PROXY_URL", "").rstrip("/")
-    if not proxy:
-        return curl_requests.Session(impersonate="chrome")
-    secret = os.getenv("GEMINI_PROXY_SECRET", "")
-    return _ProxiedSession(proxy, impersonate="chrome",
-                           headers={"x-proxy-secret": secret} if secret else None)
-
-
-class _ProxiedSession(curl_requests.Session):
-    """Переписує https://nz.ua/... на адресу воркера на рівні транспорту:
-    решта коду (і посилання, які бачить юзер) лишається з nz.ua."""
-
-    def __init__(self, proxy: str, **kwargs):
-        super().__init__(**kwargs)
-        self._proxy = proxy
-
-    def request(self, method, url, *args, **kwargs):
-        if url == BASE or url.startswith(BASE + "/"):
-            url = self._proxy + url[len(BASE):]
-        return super().request(method, url, *args, **kwargs)
+    return curl_requests.Session(impersonate="chrome", proxy=os.getenv("NZ_PROXY") or None)
 
 
 def _get_scraper(user_id: int | None):
