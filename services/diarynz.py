@@ -40,7 +40,7 @@ class InvalidCredentials(Exception):
 
 
 class NZBlocked(Exception):
-    """Cloudflare перед NZ.ua не пускає автоматичні запити (403 + cf-mitigated)."""
+    """Cloudflare перед NZ.ua не пускає бота: 403 + cf-mitigated або 429 rate limit."""
 
 
 # Запобіжник: побачили блокування — 15 хвилин узагалі не ходимо на сайт.
@@ -62,11 +62,13 @@ def _raise_if_blocked(resp=None):
         if nz_blocked():
             raise NZBlocked("NZ.ua is blocking the bot (paused)")
         return
-    if resp.status_code == 403 and resp.headers.get("cf-mitigated"):
+    # 429 — rate limit (Cloudflare на /login після шквалу перелогінів):
+    # продовжувати долбити означає лише продовжувати бан
+    if resp.status_code == 429 or (resp.status_code == 403 and resp.headers.get("cf-mitigated")):
         _nz_blocked_at = time.time()
-        logger.warning("NZ.ua answered 403 cf-mitigated=%s, pausing requests for %ss",
-                       resp.headers.get("cf-mitigated"), NZ_BLOCK_PAUSE)
-        raise NZBlocked("NZ.ua is blocking the bot (Cloudflare challenge)")
+        logger.warning("NZ.ua answered %s cf-mitigated=%s, pausing requests for %ss",
+                       resp.status_code, resp.headers.get("cf-mitigated"), NZ_BLOCK_PAUSE)
+        raise NZBlocked(f"NZ.ua is blocking the bot ({resp.status_code})")
 
 
 LINK_PRIORITIES = [
@@ -408,12 +410,20 @@ def _login_nz(scraper, login: str, password: str):
     ]
 
     resp_val = scraper.post("https://nz.ua/login", data=data, headers=DEFAULT_HEADERS, timeout=10)
+    _raise_if_blocked(resp_val)
     try:
         j = resp_val.json()
     except ValueError:
         j = {}
     if j:
-        msg = (j.get("loginform-password") or j.get("loginform-login") or ["Сталася невідома помилка"])[0]
+        errors = j if isinstance(j, dict) else {}
+        msg = (errors.get("loginform-password") or errors.get("loginform-login") or [None])[0]
+        if not msg:
+            # не логін/пароль, а щось інше (капча, ліміт спроб, нове поле форми):
+            # показуємо і логуємо справжню відповідь сайту, а не заглушку
+            logger.warning("NZ login rejected with unexpected response: %.500s", resp_val.text)
+            first = next((v for v in errors.values() if v), None)
+            msg = (first[0] if isinstance(first, list) else first) or "Сталася невідома помилка"
         raise InvalidCredentials(msg)
 
     scraper.post("https://nz.ua/login", data=data, timeout=10)

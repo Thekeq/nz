@@ -47,7 +47,7 @@ async def alert_nz_blocked():
     try:
         await bot.send_message(
             ADMIN_ID,
-            "🛑 <b>NZ.ua відповідає 403 (Cloudflare challenge)</b>\n"
+            "🛑 <b>NZ.ua блокує бота (403 challenge або 429 rate limit)</b>\n"
             "Бот не може зайти на сайт. Запити на паузі по 15 хв, юзерам показуємо пояснення.",
             parse_mode="HTML",
         )

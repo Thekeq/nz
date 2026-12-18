@@ -28,6 +28,11 @@ class NZBlockBreakerTests(unittest.TestCase):
         with self.assertRaises(self.nz.NZBlocked):
             self.nz._raise_if_blocked()   # під час паузи — без жодного запиту
 
+    def test_rate_limit_429_trips_breaker(self):
+        with self.assertRaises(self.nz.NZBlocked):
+            self.nz._raise_if_blocked(self.resp(429))
+        self.assertTrue(self.nz.nz_blocked())
+
     def test_plain_403_and_200_do_not_trip(self):
         self.nz._raise_if_blocked(self.resp(200))
         self.nz._raise_if_blocked(self.resp(403))
@@ -69,6 +74,24 @@ class NZBlockBreakerTests(unittest.TestCase):
             self.nz._open_authorized_page(scraper, 1, "l", "p", db=DB(), fernet=fernet)
         self.assertEqual(len(calls), 1)   # другий виклик на сайт не пішов
 
+    def test_login_error_shows_real_site_message(self):
+        def login(payload):
+            class Scraper:
+                def get(self, *a, **k):
+                    return SimpleNamespace(status_code=200, headers={}, text='<input name="_csrf" value="x">')
+
+                def post(self, *a, **k):
+                    return SimpleNamespace(status_code=200, headers={}, json=lambda: payload, text=str(payload))
+            try:
+                self.nz._login_nz(Scraper(), "l", "p")
+                return None
+            except self.nz.InvalidCredentials as e:
+                return str(e)
+
+        self.assertEqual(login({"loginform-password": ["Невірний пароль"]}), "Невірний пароль")
+        with self.assertLogs("services.diarynz", "WARNING"):
+            self.assertEqual(login({"loginform-verifycode": ["Код неправильний"]}), "Код неправильний")
+        self.assertIsNone(login({}))
 
 @unittest.skipIf(any(_missing(m) for m in ("bs4", "curl_cffi", "requests")), "scraper deps not installed")
 class NZProxyTests(unittest.TestCase):
