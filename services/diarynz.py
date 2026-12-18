@@ -12,8 +12,8 @@ from concurrent.futures import Future
 from collections import Counter, defaultdict
 from urllib.parse import urljoin
 import hashlib
-import cloudscraper
 import requests
+from curl_cffi import requests as curl_requests
 from bs4 import BeautifulSoup
 import datetime
 
@@ -103,7 +103,7 @@ def pick_best_link(box):
 
 def _dump_cookies(scraper) -> str:
     cookies = []
-    for cookie in scraper.cookies:
+    for cookie in scraper.cookies.jar:
         rest = {}
         for key, value in (getattr(cookie, "_rest", {}) or {}).items():
             if value is None or isinstance(value, (str, int, float, bool)):
@@ -123,7 +123,6 @@ def _dump_cookies(scraper) -> str:
 
     payload = {
         "version": 2,
-        "user_agent": scraper.headers.get("User-Agent"),
         "cookies": sorted(cookies, key=lambda c: (c["domain"], c["path"], c["name"])),
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -133,10 +132,8 @@ def _load_cookies(scraper, raw_cookies: str):
     payload = json.loads(raw_cookies)
 
     if isinstance(payload, dict) and isinstance(payload.get("cookies"), list):
-        user_agent = payload.get("user_agent")
-        if user_agent:
-            scraper.headers.update({"User-Agent": user_agent})
-
+        # user_agent зі старих (cloudscraper) записів ігноруємо: UA задає
+        # impersonate, і чужий UA поверх Chrome-TLS — прямий тригер Cloudflare
         scraper.cookies.clear()
         for item in payload["cookies"]:
             name = item.get("name")
@@ -153,7 +150,7 @@ def _load_cookies(scraper, raw_cookies: str):
                 expires=item.get("expires"),
                 rest=item.get("rest") or {},
             )
-            scraper.cookies.set_cookie(cookie)
+            scraper.cookies.jar.set_cookie(cookie)
         return
 
     # Legacy format: {"PHPSESSID": "...", ...}
@@ -234,9 +231,14 @@ def _with_user_session_lock(func):
     return wrapper
 
 
+def _new_scraper():
+    # TLS/HTTP2-відбиток справжнього Chrome — Cloudflare бачить браузер, а не Python
+    return curl_requests.Session(impersonate="chrome")
+
+
 def _get_scraper(user_id: int | None):
     if user_id is None:
-        return cloudscraper.create_scraper(), False
+        return _new_scraper(), False
 
     now = time.time()
     with _SESSION_LOCKS_GUARD:
@@ -251,7 +253,7 @@ def _get_scraper(user_id: int | None):
             except Exception:
                 pass
 
-        scraper = cloudscraper.create_scraper()
+        scraper = _new_scraper()
         _SCRAPER_CACHE[user_id] = {"scraper": scraper, "last_used": now}
 
         # витісняємо найдавніше використані, поки не влізе в ліміт
@@ -389,14 +391,16 @@ def _login_nz(scraper, login: str, password: str):
         raise RuntimeError("Не удалось получить CSRF токен.")
     csrf = csrf_tag["value"]
 
-    data = {
-        "_csrf": csrf,
-        "LoginForm[login]": login,
-        "LoginForm[password]": password,
-        "LoginForm[rememberMe]": ["0", "1"],
-        "ajax": "login-form",
-        "login-button": "undefined",
-    }
+    # список пар, не dict: curl_cffi кодує dict без doseq і зіпсував би rememberMe
+    data = [
+        ("_csrf", csrf),
+        ("LoginForm[login]", login),
+        ("LoginForm[password]", password),
+        ("LoginForm[rememberMe]", "0"),
+        ("LoginForm[rememberMe]", "1"),
+        ("ajax", "login-form"),
+        ("login-button", "undefined"),
+    ]
 
     resp_val = scraper.post("https://nz.ua/login", data=data, headers=DEFAULT_HEADERS, timeout=10)
     try:

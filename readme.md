@@ -5,7 +5,7 @@ API aggregation, and generative AI to automate educational tracking and provide 
 
 ## 🚀 Technical Highlights
     
-* **Advanced Web Scraping**: Implements `cloudscraper` and `BeautifulSoup4` to bypass Cloudflare protection and extract
+* **Advanced Web Scraping**: Implements `curl_cffi` and `BeautifulSoup4` to bypass Cloudflare protection and extract
   DOM data from legacy educational platforms without open APIs.
 * **NZ.ua Integration**: Securely signs in to Нові Знання and parses schedules, homework, grades, and school news.
 * **Asynchronous Task Queue**: Custom background scheduler (`asyncio`) handling real-time push notifications for lesson

@@ -4,7 +4,7 @@ import unittest
 
 missing_deps = [
     name
-    for name in ("requests", "cloudscraper", "bs4")
+    for name in ("requests", "curl_cffi", "bs4")
     if importlib.util.find_spec(name) is None
 ]
 
@@ -19,14 +19,14 @@ class DiaryNzCookieTests(unittest.TestCase):
         from services.diarynz import _dump_cookies, _load_cookies, _session_signature
 
     def make_scraper(self):
-        scraper = type("DummyScraper", (), {})()
-        scraper.cookies = requests.cookies.RequestsCookieJar()
-        scraper.headers = {"User-Agent": "ua-1"}
+        from services.diarynz import _new_scraper
+        scraper = _new_scraper()
+        self.addCleanup(scraper.close)
         return scraper
 
-    def test_cookie_dump_load_preserves_session_cookie_metadata_and_user_agent(self):
+    def test_cookie_dump_load_preserves_session_cookie_metadata(self):
         source = self.make_scraper()
-        source.cookies.set_cookie(requests.cookies.create_cookie(
+        source.cookies.jar.set_cookie(requests.cookies.create_cookie(
             name="PHPSESSID",
             value="session-id",
             domain="nz.ua",
@@ -35,7 +35,7 @@ class DiaryNzCookieTests(unittest.TestCase):
             expires=4102444800,
             rest={"HttpOnly": None},
         ))
-        source.cookies.set_cookie(requests.cookies.create_cookie(
+        source.cookies.jar.set_cookie(requests.cookies.create_cookie(
             name="cf_clearance",
             value="cf-token",
             domain=".nz.ua",
@@ -46,15 +46,12 @@ class DiaryNzCookieTests(unittest.TestCase):
 
         raw = _dump_cookies(source)
         payload = json.loads(raw)
-        self.assertEqual(payload["user_agent"], "ua-1")
         self.assertEqual({c["name"] for c in payload["cookies"]}, {"PHPSESSID", "cf_clearance"})
 
         target = self.make_scraper()
-        target.headers["User-Agent"] = "ua-2"
         _load_cookies(target, raw)
 
-        self.assertEqual(target.headers["User-Agent"], "ua-1")
-        php_session = next(cookie for cookie in target.cookies if cookie.name == "PHPSESSID")
+        php_session = next(cookie for cookie in target.cookies.jar if cookie.name == "PHPSESSID")
         self.assertEqual(php_session.value, "session-id")
         self.assertEqual(php_session.domain, "nz.ua")
         self.assertEqual(php_session.path, "/")
@@ -68,7 +65,7 @@ class DiaryNzCookieTests(unittest.TestCase):
 
     def test_session_signature_changes_when_cookie_expiry_changes(self):
         scraper = self.make_scraper()
-        scraper.cookies.set_cookie(requests.cookies.create_cookie(
+        scraper.cookies.jar.set_cookie(requests.cookies.create_cookie(
             name="PHPSESSID",
             value="session-id",
             domain="nz.ua",
@@ -77,7 +74,7 @@ class DiaryNzCookieTests(unittest.TestCase):
         first = _session_signature(_dump_cookies(scraper))
 
         scraper.cookies.clear()
-        scraper.cookies.set_cookie(requests.cookies.create_cookie(
+        scraper.cookies.jar.set_cookie(requests.cookies.create_cookie(
             name="PHPSESSID",
             value="session-id",
             domain="nz.ua",

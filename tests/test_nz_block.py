@@ -7,7 +7,7 @@ def _missing(name):
     return importlib.util.find_spec(name) is None
 
 
-@unittest.skipIf(any(_missing(m) for m in ("bs4", "cloudscraper", "requests")), "scraper deps not installed")
+@unittest.skipIf(any(_missing(m) for m in ("bs4", "curl_cffi", "requests")), "scraper deps not installed")
 class NZBlockBreakerTests(unittest.TestCase):
     def setUp(self):
         from services import diarynz

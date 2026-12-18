@@ -13,7 +13,7 @@ NZ_ANCHOR_LINE = '1. <i>08:00 - 08:45</i> <a href="https://meet.google.com/aaa-b
 
 missing_deps = [
     name
-    for name in ("requests", "cloudscraper", "bs4")
+    for name in ("requests", "curl_cffi", "bs4")
     if importlib.util.find_spec(name) is None
 ]
 

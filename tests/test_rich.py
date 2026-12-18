@@ -152,7 +152,7 @@ class GradeMathTests(unittest.TestCase):
 
 
 @unittest.skipIf(
-    any(importlib.util.find_spec(m) is None for m in ("bs4", "cloudscraper", "requests")),
+    any(importlib.util.find_spec(m) is None for m in ("bs4", "curl_cffi", "requests")),
     "scraper deps not installed",
 )
 class ClassicFormatTests(unittest.TestCase):
