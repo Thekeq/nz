@@ -12,7 +12,7 @@ from loader import (db, SEMAPHORE, SENT_REMINDERS, WRAPPED_CACHE, HW_AI_CACHE,
 )
 from services.diarynz import (cleanup_session_cache, clear_grade_statement_cache, nz_blocked,
     get_diary_schedule, get_grade_events, get_diary_homework, get_homework_events,
-    get_diary_grades
+    get_diary_grades, InvalidCredentials, NZBlocked
 )
 from services.digest import has_lessons, has_conf_link, build_digest_text, is_school_time
 from utils import safe_send, alert_nz_blocked, REF_REWARD_INVITES
@@ -312,6 +312,12 @@ async def _send_weekly_wrapped(user_id: int, login: str, enc_password: str, week
             db.set_weekly_wrapped_status(user_id, week_key, "sent", "")
         else:
             db.set_weekly_wrapped_status(user_id, week_key, "error", "Telegram не прийняв повідомлення")
+    except InvalidCredentials as exc:
+        # пароль на nz.ua змінили — до кінця тижня не логінимось щогодини
+        # (шквал невдалих логінів і є те, за що Cloudflare ріже /login)
+        db.set_weekly_wrapped_status(user_id, week_key, "bad_credentials", str(exc))
+    except NZBlocked:
+        db.set_weekly_wrapped_status(user_id, week_key, "error", "NZ.ua блокує бота")
     except Exception as exc:
         logger.exception("Weekly Wrapped failed for user_id=%s", user_id)
         db.set_weekly_wrapped_status(user_id, week_key, "error", str(exc))
@@ -324,7 +330,7 @@ async def weekly_wrapped_task():
     """Send each logged-in user one weekly Wrapped from Friday 18:00 through Sunday."""
     while True:
         week_key = weekly_wrapped_week_key()
-        if week_key:
+        if week_key and not nz_blocked():
             tasks = [
                 _send_weekly_wrapped(user_id, login, enc_password, week_key)
                 for user_id, login, enc_password in db.get_users_with_credentials()

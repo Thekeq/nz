@@ -1,6 +1,9 @@
 import asyncio
 import logging
 from html import escape
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.filters import ExceptionTypeFilter
+from aiogram.types import ErrorEvent
 from loader import dp, bot, LOG_LEVEL, db, ADMIN_ID
 from handlers import auth, school, vip, admin, common, parents
 from middlewares import ChannelSubscriptionMiddleware, MetricsMiddleware
@@ -41,8 +44,20 @@ async def supervised(name: str, task_fn):
             await asyncio.sleep(60)
 
 
+async def user_blocked_bot(event: ErrorEvent):
+    """Юзер заблокував бота, поки ми відповідали: це не помилка коду,
+    трейсбек у лозі — лише шум. Позначаємо як safe_send (знімається в ensure_user)."""
+    user = getattr(event.update.event, "from_user", None)
+    if user:
+        db.mark_blocked(user.id)
+        logger.info("User %s blocked the bot during an update", user.id)
+    return True
+
+
 async def main():
     logger.info("Bot starting")
+
+    dp.errors.register(user_blocked_bot, ExceptionTypeFilter(TelegramForbiddenError))
 
     metrics = MetricsMiddleware(db)
     channel_subscription = ChannelSubscriptionMiddleware()

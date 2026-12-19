@@ -88,6 +88,7 @@ async def weekly_wrapped_log(message: Message):
         f"🧾 <b>Журнал тижневих Wrapped</b> ({scope})",
         f"✅ Надіслано: <b>{counts.get('sent', 0)}</b>",
         f"⏭ Без оцінок: <b>{counts.get('no_grades', 0)}</b>",
+        f"🔑 Невірний пароль: <b>{counts.get('bad_credentials', 0)}</b>",
         f"❌ Помилки: <b>{counts.get('error', 0)}</b>",
         "",
         "<b>Останні записи:</b>",
@@ -96,6 +97,7 @@ async def weekly_wrapped_log(message: Message):
         "sent": "✅",
         "no_grades": "⏭",
         "error": "❌",
+        "bad_credentials": "🔑",
         "processing": "⏳",
     }
     for item in logs[:30]:

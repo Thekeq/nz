@@ -1070,6 +1070,9 @@ def get_diary_grades(
 ) -> tuple[dict[str, float | None], str]:
     try:
         data = get_grades_data(login, password, days_back=days_back, user_id=user_id, db=db, fernet=fernet)
+    except (InvalidCredentials, NZBlocked):
+        # не «помилка даних»: викликач має знати, що пароль невірний чи сайт блокує
+        raise
     except Exception as e:
         logger.exception("Failed to get NZ grades")
         return {}, f"Помилка отримання даних: {e}"

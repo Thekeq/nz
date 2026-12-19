@@ -20,7 +20,7 @@ from loader import (db, bot, HW_AI_CACHE, WRAPPED_CACHE, fernet, SEMAPHORE, ADMI
     CHANNEL_ID)
 from utils import (
     track_activity, fix_ai_response, user_can_call, compact_num, answer_long, answer_rich, safe_send,
-    REF_REWARD_INVITES,
+    REF_REWARD_INVITES, nz_error_text,
 )
 from keyboards import (
     build_vip_kb, build_main_kb, share_kb, payment_keyboard, get_styles_kb, vip_plans_kb, vip_upsell_kb,
@@ -29,7 +29,7 @@ from states import AIStates, WrappedState
 from services.ai import ai, AIUnavailable
 from services.drawer import draw_wrapped
 from services import rich
-from services.diarynz import get_diary_grades
+from services.diarynz import get_diary_grades, InvalidCredentials, NZBlocked
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -640,6 +640,13 @@ async def send_wrapped(message: Message, state: FSMContext):
                 "file_id": photo_id,
                 "caption": f"🔥 Мій середній бал: {avg}! (Стиль: Default)\nХочеш побачити свої результати? Заходь: https://t.me/{BOT_USERNAME}?start={user_id}"
             }
+    except (InvalidCredentials, NZBlocked) as e:
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        text = f"❌ {escape(str(e))}" if isinstance(e, InvalidCredentials) else await nz_error_text("")
+        await message.answer(text, parse_mode="HTML")
     except Exception:
         try:
             await wait_msg.delete()

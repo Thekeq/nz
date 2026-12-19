@@ -515,7 +515,7 @@ class DataBase:
                     reason='',
                     sent_at=NULL,
                     updated_at=strftime('%s','now')
-                WHERE weekly_wrapped_sends.status <> 'sent'
+                WHERE weekly_wrapped_sends.status NOT IN ('sent', 'bad_credentials')
                   AND (
                     weekly_wrapped_sends.status <> 'processing'
                     OR weekly_wrapped_sends.updated_at < strftime('%s','now') - ?

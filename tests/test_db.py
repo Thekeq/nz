@@ -94,6 +94,16 @@ class DataBaseTests(unittest.TestCase):
 
         self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))
 
+    def test_weekly_wrapped_does_not_retry_bad_credentials(self):
+        # невірний пароль щогодини = шквал невдалих логінів на nz.ua
+        self.db.ensure_user(1)
+
+        self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))
+        self.db.set_weekly_wrapped_status(1, "2026-09-25", "bad_credentials", "wrong")
+
+        self.assertFalse(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))
+        self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-10-02"))
+
     def test_nz_session_metrics_count_events(self):
         self.db.record_nz_session_event("cookie_reuse")
         self.db.record_nz_session_event("cookie_reuse")
