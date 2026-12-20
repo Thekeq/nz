@@ -1,3 +1,4 @@
+from html import escape
 import asyncio
 import time
 import re
@@ -85,14 +86,11 @@ async def get_diary(message: Message, state: FSMContext):
                 await answer_rich(message, rich_schedule, schedule)
 
         except InvalidCredentials as e:
-            await message.answer(f"❌ {e}", reply_markup=kb_retry)
+            await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
 
         except Exception:
             logger.exception("Failed to get diary for user_id=%s", user_id)
-            await message.answer(
-                await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."),
-                reply_markup=kb_retry
-            )
+            await message.answer(await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."))
     else:
         if message.chat.type == "private":
             await message.answer("Щоб почати, увійдіть у свій аккаунт\n"
@@ -149,9 +147,11 @@ async def homework_cmd(message: Message, state: FSMContext):
             disable_web_page_preview=True
         )
 
+    except InvalidCredentials as e:
+        await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
     except Exception:
         logger.exception("Failed to get homework for user_id=%s", user_id)
-        await message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте ще раз пізніше."), reply_markup=kb_retry)
+        await message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте ще раз пізніше."))
 
 
 @router.message(Command('news'))
@@ -199,9 +199,11 @@ async def news_command(message: Message, state: FSMContext):
             message, rich.news(items), format_news(items),
             reply_markup=result_actions_kb(user_id), disable_web_page_preview=True
         )
+    except InvalidCredentials as e:
+        await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
     except Exception:
         logger.exception("Failed to get news for user_id=%s", user_id)
-        await message.answer(await nz_error_text("❌ Не вдалося отримати новини. Спробуйте пізніше."), reply_markup=kb_retry)
+        await message.answer(await nz_error_text("❌ Не вдалося отримати новини. Спробуйте пізніше."))
 
 
 def _no_grades_note(text: str) -> str:
@@ -368,14 +370,11 @@ async def get_grades(message: Message, state: FSMContext):
             await answer_long(message, classic_note + final_text, reply_markup=classic_kb, parse_mode="HTML")
 
     except InvalidCredentials as e:
-        await message.answer(f"❌ {e}", reply_markup=kb_retry)
+        await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
 
     except Exception:
         logger.exception("Failed to get grades for user_id=%s", user_id)
-        await message.answer(
-            await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."),
-            reply_markup=kb_retry
-        )
+        await message.answer(await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."))
 
 
 @router.callback_query(F.data.startswith("grades_page:"))

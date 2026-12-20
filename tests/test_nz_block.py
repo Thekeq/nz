@@ -33,9 +33,20 @@ class NZBlockBreakerTests(unittest.TestCase):
             self.nz._raise_if_blocked(self.resp(429))
         self.assertTrue(self.nz.nz_blocked())
 
+    def test_cloudflare_ip_ban_page_trips_breaker(self):
+        # бан IP: 403 без cf-mitigated, впізнаємо за сторінкою Cloudflare
+        page = self.resp(403)
+        page.text = "<html><head><title>Access denied | nz.ua used Cloudflare to restrict access</title>"
+        with self.assertRaises(self.nz.NZBlocked):
+            self.nz._raise_if_blocked(page)
+        self.assertTrue(self.nz.nz_blocked())
+
     def test_plain_403_and_200_do_not_trip(self):
         self.nz._raise_if_blocked(self.resp(200))
         self.nz._raise_if_blocked(self.resp(403))
+        site_403 = self.resp(403)
+        site_403.text = "<title>Доступ заборонено | Нові Знання</title>"
+        self.nz._raise_if_blocked(site_403)
         self.assertFalse(self.nz.nz_blocked())
 
     def test_breaker_expires(self):
@@ -73,6 +84,60 @@ class NZBlockBreakerTests(unittest.TestCase):
         with self.assertRaises(self.nz.NZBlocked):
             self.nz._open_authorized_page(scraper, 1, "l", "p", db=DB(), fernet=fernet)
         self.assertEqual(len(calls), 1)   # другий виклик на сайт не пішов
+
+    def _reuse_session(self, get):
+        """_open_authorized_page зі збереженою сесією; get — відповідь/виняток сайту.
+        Повертає (виняток або None, чи стерли сесію, чи пробували логінитись)."""
+        state = {"deleted": False, "logged_in": False}
+
+        class DB:
+            def get_session_cookies(self, uid):
+                return "enc"
+
+            def delete_session_cookies(self, uid):
+                state["deleted"] = True
+
+            def record_nz_session_event(self, event):
+                pass
+
+        scraper = SimpleNamespace(get=get, cookies=SimpleNamespace(update=lambda d: None))
+        fernet = SimpleNamespace(decrypt=lambda b: b'{"PHPSESSID": "x"}')
+        original_login = self.nz._login_nz
+
+        def fake_login(*a):
+            state["logged_in"] = True
+            raise RuntimeError("stop after login attempt")
+
+        self.nz._login_nz = fake_login
+        try:
+            self.nz._open_authorized_page(scraper, 1, "l", "p", db=DB(), fernet=fernet)
+            error = None
+        except Exception as e:
+            error = e
+        finally:
+            self.nz._login_nz = original_login
+        return error, state["deleted"], state["logged_in"]
+
+    def test_network_error_keeps_session(self):
+        def get(*a, **k):
+            raise ConnectionError("proxy down")
+        error, deleted, logged_in = self._reuse_session(get)
+        self.assertIsInstance(error, ConnectionError)
+        self.assertFalse(deleted)
+        self.assertFalse(logged_in)
+
+    def test_site_error_page_keeps_session(self):
+        error, deleted, logged_in = self._reuse_session(lambda *a, **k: self.resp(502))
+        self.assertIsInstance(error, RuntimeError)
+        self.assertFalse(deleted)
+        self.assertFalse(logged_in)
+
+    def test_login_page_means_expired_session(self):
+        page = self.resp(200)
+        page.text = '<form id="login-form"><input name="_csrf" value="x"><input name="LoginForm[login]"></form>'
+        error, deleted, logged_in = self._reuse_session(lambda *a, **k: page)
+        self.assertTrue(deleted)
+        self.assertTrue(logged_in)
 
     def test_login_error_shows_real_site_message(self):
         def login(payload):

@@ -1,3 +1,4 @@
+from html import escape
 import asyncio
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardRemove
@@ -99,7 +100,7 @@ async def process_password(message: Message, state: FSMContext):
         await start(message, state)
 
     except InvalidCredentials as e:
-        await message.answer(f"❌ {e}", reply_markup=kb_retry)
+        await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
     except NZBlocked:
         await message.answer(await nz_error_text(""), parse_mode="HTML", reply_markup=kb_retry)
     except Exception as e:
@@ -143,9 +144,13 @@ async def logout(message: Message):
 async def retry_login(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
 
-    if db.has_credentials(user_id):
-        clear_user_session_cache(user_id)
-        db.delete_user(user_id)
+    # Креди НЕ стираємо: раніше кнопка під будь-якою помилкою розлогінювала
+    # одразу, і хто не довів новий вхід до кінця — лишався без акаунту.
+    # Нові креди перезапишуть старі (add_user — upsert) лише після успішного
+    # входу. Сесію ж прибираємо: інакше перевірка нового пароля пройшла б
+    # на cookies старого акаунту.
+    clear_user_session_cache(user_id)
+    db.delete_session_cookies(user_id)
 
     await state.set_state(AuthStates.login)
     await callback.message.answer(

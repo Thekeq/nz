@@ -64,11 +64,25 @@ def _raise_if_blocked(resp=None):
         return
     # 429 — rate limit (Cloudflare на /login після шквалу перелогінів):
     # продовжувати долбити означає лише продовжувати бан
-    if resp.status_code == 429 or (resp.status_code == 403 and resp.headers.get("cf-mitigated")):
+    if resp.status_code == 429 or (resp.status_code == 403 and _is_cloudflare_block(resp)):
         _nz_blocked_at = time.time()
         logger.warning("NZ.ua answered %s cf-mitigated=%s, pausing requests for %ss",
                        resp.status_code, resp.headers.get("cf-mitigated"), NZ_BLOCK_PAUSE)
         raise NZBlocked(f"NZ.ua is blocking the bot ({resp.status_code})")
+
+
+_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _is_cloudflare_block(resp) -> bool:
+    """403 від Cloudflare, а не від самого сайту: challenge (cf-mitigated) або
+    сторінка бану IP «Access denied | … used Cloudflare to restrict access» —
+    у неї cf-mitigated немає, і без цієї перевірки бот сотнями ловив
+    «Не удалось получить CSRF токен» замість паузи."""
+    if resp.headers.get("cf-mitigated"):
+        return True
+    title = _TITLE_RE.search((resp.text or "")[:5000])
+    return bool(title and "cloudflare" in title.group(1).lower())
 
 
 LINK_PRIORITIES = [
@@ -509,6 +523,15 @@ def _open_authorized_page(
             try:
                 raw_cookies = fernet.decrypt(encrypted.encode()).decode()
                 _load_cookies(scraper, raw_cookies)
+            except Exception:
+                logger.exception("Stored NZ session cookies are unreadable for user_id=%s", user_id)
+                _record_nz_event(db, "cookie_error")
+                db.delete_session_cookies(user_id)
+            else:
+                # Мережеві помилки, NZBlocked і помилки сайту летять нагору, сесію
+                # НЕ стираємо: вона, найімовірніше, жива. Раніше будь-який таймаут
+                # проксі стирав її — юзера перелогінювало, а шквал перелогінів
+                # і є те, за що Cloudflare банить IP.
                 resp = scraper.get(url, params=params, timeout=10)
                 _raise_if_blocked(resp)
                 soup = BeautifulSoup(resp.text, "html.parser")
@@ -517,15 +540,10 @@ def _open_authorized_page(
                     _record_nz_event(db, "cookie_reuse")
                     logger.debug("Reused NZ session cookies for user_id=%s", user_id)
                     return resp, soup
+                if resp.status_code >= 400 and not _is_login_page(soup):
+                    raise RuntimeError(f"NZ.ua answered {resp.status_code}")
                 logger.debug("Stored NZ session cookies are expired for user_id=%s", user_id)
                 _record_nz_event(db, "cookie_expired")
-                db.delete_session_cookies(user_id)
-            except NZBlocked:
-                # сесія жива, просто сайт нас не пускає — не стираємо її
-                raise
-            except Exception:
-                logger.exception("Failed to reuse NZ session cookies for user_id=%s", user_id)
-                _record_nz_event(db, "cookie_error")
                 db.delete_session_cookies(user_id)
 
     logger.debug("Logging in to NZ for user_id=%s", user_id)
