@@ -24,7 +24,7 @@ from services import rich
 from services.diarynz import (
     get_schedule_data, format_schedule, get_homework_data, format_homework,
     get_news_data, format_news, get_grades_data, format_grades,
-    get_grade_statement, set_grade_statement_main, store_grade_statement, InvalidCredentials,
+    get_grade_statement, set_grade_statement_main, store_grade_statement, InvalidCredentials, NZBlocked,
 )
 
 router = Router()
@@ -88,8 +88,9 @@ async def get_diary(message: Message, state: FSMContext):
         except InvalidCredentials as e:
             await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
 
-        except Exception:
-            logger.exception("Failed to get diary for user_id=%s", user_id)
+        except Exception as e:
+            if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+                logger.exception("Failed to get diary for user_id=%s", user_id)
             await message.answer(await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."))
     else:
         if message.chat.type == "private":
@@ -149,8 +150,9 @@ async def homework_cmd(message: Message, state: FSMContext):
 
     except InvalidCredentials as e:
         await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
-    except Exception:
-        logger.exception("Failed to get homework for user_id=%s", user_id)
+    except Exception as e:
+        if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+            logger.exception("Failed to get homework for user_id=%s", user_id)
         await message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте ще раз пізніше."))
 
 
@@ -201,8 +203,9 @@ async def news_command(message: Message, state: FSMContext):
         )
     except InvalidCredentials as e:
         await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
-    except Exception:
-        logger.exception("Failed to get news for user_id=%s", user_id)
+    except Exception as e:
+        if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+            logger.exception("Failed to get news for user_id=%s", user_id)
         await message.answer(await nz_error_text("❌ Не вдалося отримати новини. Спробуйте пізніше."))
 
 
@@ -372,8 +375,9 @@ async def get_grades(message: Message, state: FSMContext):
     except InvalidCredentials as e:
         await message.answer(f"❌ {escape(str(e))}", reply_markup=kb_retry)
 
-    except Exception:
-        logger.exception("Failed to get grades for user_id=%s", user_id)
+    except Exception as e:
+        if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+            logger.exception("Failed to get grades for user_id=%s", user_id)
         await message.answer(await nz_error_text("❌ Сталася помилка. Спробуйте пізніше."))
 
 
@@ -476,8 +480,9 @@ async def diary_day_selected(callback: CallbackQuery):
                 # Засчитать рефералку ТОЛЬКО после verified и только 1 раз на юзера
                 await process_referral_reward(user_id)
 
-    except Exception:
-        logger.exception("Failed to get diary day for user_id=%s day=%s", user_id, day)
+    except Exception as e:
+        if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+            logger.exception("Failed to get diary day for user_id=%s day=%s", user_id, day)
         await callback.message.answer(await nz_error_text("❌ Не вдалося отримати розклад. Спробуйте пізніше."))
         return
 
@@ -525,8 +530,9 @@ async def diary_hw_selected(callback: CallbackQuery):
                 fernet=fernet
             )
 
-    except Exception:
-        logger.exception("Failed to get homework day for user_id=%s day=%s", user_id, day)
+    except Exception as e:
+        if not isinstance(e, NZBlocked):  # пауза через блок — не помилка коду
+            logger.exception("Failed to get homework day for user_id=%s day=%s", user_id, day)
         await callback.message.answer(await nz_error_text("❌ Не вдалося отримати ДЗ. Спробуйте пізніше."))
         return
 

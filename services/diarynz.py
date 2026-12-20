@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from urllib.parse import urljoin
 import hashlib
 import requests
-from curl_cffi import requests as curl_requests
+from curl_cffi import requests as curl_requests, CurlOpt
 from bs4 import BeautifulSoup
 import datetime
 
@@ -292,7 +292,10 @@ def _new_scraper():
     # 403 challenge, тому за потреби ходимо через проксі: NZ_PROXY, наприклад
     # socks5h://127.0.0.1:40000 (Cloudflare WARP) або http://user:pass@host:port.
     # Env читаємо тут, а не при імпорті: модуль може імпортуватись раніше load_dotenv.
-    return _Session(impersonate="chrome", proxy=os.getenv("NZ_PROXY") or None)
+    # Тільки IPv4: IPv6-адреси WARP nz.ua банить («Attention Required!»), а IPv4 —
+    # пускає. Діє, коли DNS резолвить бот: проксі socks5://, не socks5h://.
+    return _Session(impersonate="chrome", proxy=os.getenv("NZ_PROXY") or None,
+                    curl_options={CurlOpt.IPRESOLVE: 1})  # 1 = CURL_IPRESOLVE_V4
 
 
 def _get_scraper(user_id: int | None):
