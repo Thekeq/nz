@@ -42,6 +42,9 @@ fernet = Fernet(KEY)
 
 # Глобальні об'єкти
 SEMAPHORE = asyncio.Semaphore(3)
+# Окрема черга для фонових задач: інакше сотні фонових перевірок, що чекають
+# свого слоту темпу, стояли б у SEMAPHORE перед кнопками юзерів
+BG_SEMAPHORE = asyncio.Semaphore(2)
 RATE_LOCK = asyncio.Lock()
 KYIV_TZ = pytz.timezone("Europe/Kiev")
 

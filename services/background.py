@@ -7,7 +7,7 @@ import re
 import logging
 from html import escape
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
-from loader import (db, SEMAPHORE, SENT_REMINDERS, WRAPPED_CACHE, HW_AI_CACHE,
+from loader import (db, BG_SEMAPHORE, SENT_REMINDERS, WRAPPED_CACHE, HW_AI_CACHE,
     USER_LAST_CALL, KYIV_TZ, fernet, BOT_USERNAME
 )
 from services.diarynz import (cleanup_session_cache, clear_grade_statement_cache, nz_blocked,
@@ -86,7 +86,7 @@ async def check_lessons():
 
         if tasks:
             # паралельно, щоб усі юзери встигали у вікно нагадування;
-            # навантаження на скрапінг обмежує SEMAPHORE усередині задач
+            # навантаження на скрапінг обмежує BG_SEMAPHORE і темп NZ_BG_RPS
             await asyncio.gather(*tasks)
 
         await sleep_to_next_minute()
@@ -115,7 +115,7 @@ async def _check_lessons_nz(user_id: int, login: str, enc_password: str):
             return
 
         password = fernet.decrypt(enc_password.encode()).decode()
-        async with SEMAPHORE:
+        async with BG_SEMAPHORE:
             schedule_text = await asyncio.to_thread(get_diary_schedule,
                 login,
                 password, days=["сьогодні"], user_id=user_id, db=db, fernet=fernet
@@ -164,7 +164,7 @@ async def check_grades():
 
                 password = fernet.decrypt(enc_password.encode()).decode()
 
-                async with SEMAPHORE:
+                async with BG_SEMAPHORE:
                     events = await asyncio.to_thread(get_grade_events,
                         login,
                         password,
@@ -264,7 +264,7 @@ async def _send_weekly_wrapped(user_id: int, login: str, enc_password: str, week
         now = datetime.datetime.now(KYIV_TZ)
         days_back = now.weekday() + 1
 
-        async with SEMAPHORE:
+        async with BG_SEMAPHORE:
             grades, text = await asyncio.to_thread(
                 get_diary_grades,
                 login,
@@ -344,7 +344,7 @@ async def _fetch_digest_parts(user_id: int, login: str, enc_password: str):
     """Тягне розклад і ДЗ на сьогодні. Повертає (schedule, homework)."""
     password = fernet.decrypt(enc_password.encode()).decode()
 
-    async with SEMAPHORE:
+    async with BG_SEMAPHORE:
         schedule = await asyncio.to_thread(
             get_diary_schedule, login, password, days=["сьогодні"], user_id=user_id, db=db, fernet=fernet
         )
@@ -354,7 +354,7 @@ async def _fetch_digest_parts(user_id: int, login: str, enc_password: str):
 
     homework = ""
     try:
-        async with SEMAPHORE:
+        async with BG_SEMAPHORE:
             homework = await asyncio.to_thread(
                 get_diary_homework, login, password, days=["сьогодні"], user_id=user_id, db=db, fernet=fernet
             )
@@ -452,7 +452,7 @@ async def check_homework():
                     continue
 
                 password = fernet.decrypt(enc_password.encode()).decode()
-                async with SEMAPHORE:
+                async with BG_SEMAPHORE:
                     events = await asyncio.to_thread(get_homework_events, login, password, days=["сьогодні", "завтра"], user_id=user_id, db=db, fernet=fernet
                     )
 

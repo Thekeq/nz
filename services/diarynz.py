@@ -5,6 +5,7 @@ import os
 import logging
 import json
 import threading
+import contextvars
 import functools
 import inspect
 import time
@@ -248,13 +249,50 @@ def _with_user_session_lock(func):
     return wrapper
 
 
+# Ліміт темпу для ФОНОВИХ запитів (оцінки, ДЗ, нагадування, Wrapped, дайджест).
+# Саме фон дає майже все навантаження: після роздачі VIP усім він ходив на
+# сайт за кожного юзера, і Cloudflare забанив IP. Кнопки юзерів не гальмуємо —
+# люди не клікають тисячами, а чекати хвилину на розклад ніхто не стане.
+# Прапорець ставить main.supervised для фонових задач; asyncio.to_thread
+# переносить його в потік, де робиться запит.
+nz_background = contextvars.ContextVar("nz_background", default=False)
+_BG_RATE_LOCK = threading.Lock()
+_bg_next_slot = 0.0
+
+
+def _background_rps() -> float:
+    try:
+        return max(float(os.getenv("NZ_BG_RPS") or 3), 0.05)
+    except ValueError:
+        return 3.0
+
+
+def _wait_background_slot():
+    """Рівномірно розставляє фонові запити: не частіше NZ_BG_RPS на секунду."""
+    global _bg_next_slot
+    if not nz_background.get():
+        return
+    with _BG_RATE_LOCK:
+        now = time.monotonic()
+        slot = max(now, _bg_next_slot)
+        _bg_next_slot = slot + 1 / _background_rps()
+    if slot > now:
+        time.sleep(slot - now)   # поза локом: інші потоки бронюють наступні слоти
+
+
+class _Session(curl_requests.Session):
+    def request(self, *args, **kwargs):
+        _wait_background_slot()
+        return super().request(*args, **kwargs)
+
+
 def _new_scraper():
     # TLS/HTTP2-відбиток справжнього Chrome — Cloudflare бачить браузер, а не Python.
     # IP дата-центру (і навіть Cloudflare Workers) nz.ua все одно відповідає
     # 403 challenge, тому за потреби ходимо через проксі: NZ_PROXY, наприклад
     # socks5h://127.0.0.1:40000 (Cloudflare WARP) або http://user:pass@host:port.
     # Env читаємо тут, а не при імпорті: модуль може імпортуватись раніше load_dotenv.
-    return curl_requests.Session(impersonate="chrome", proxy=os.getenv("NZ_PROXY") or None)
+    return _Session(impersonate="chrome", proxy=os.getenv("NZ_PROXY") or None)
 
 
 def _get_scraper(user_id: int | None):

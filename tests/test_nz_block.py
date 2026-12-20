@@ -190,5 +190,36 @@ class NZProxyTests(unittest.TestCase):
         self.assertEqual(seen, ["http://nz.example/schedule/diary"])
 
 
+
+@unittest.skipIf(any(_missing(m) for m in ("bs4", "curl_cffi", "requests")), "scraper deps not installed")
+class NZBackgroundRateTests(unittest.TestCase):
+    def test_only_background_requests_are_paced(self):
+        import asyncio
+        import os
+        import time
+        from unittest import mock
+        from services import diarynz
+
+        def three_slots():
+            start = time.monotonic()
+            for _ in range(3):
+                diarynz._wait_background_slot()
+            return time.monotonic() - start
+
+        async def background_task():
+            diarynz.nz_background.set(True)          # як у main.supervised
+            return await asyncio.to_thread(three_slots)
+
+        async def run():
+            user = await asyncio.to_thread(three_slots)
+            background = await asyncio.create_task(background_task())
+            return user, background
+
+        diarynz._bg_next_slot = 0.0
+        with mock.patch.dict(os.environ, {"NZ_BG_RPS": "10"}):
+            user, background = asyncio.run(run())
+        self.assertLess(user, 0.05)                 # кнопки юзерів не чекають
+        self.assertGreaterEqual(background, 0.18)   # 3 запити при 10/с: паузи 0.1 + 0.1
+
 if __name__ == "__main__":
     unittest.main()

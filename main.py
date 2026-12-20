@@ -5,6 +5,7 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import ExceptionTypeFilter
 from aiogram.types import ErrorEvent
 from loader import dp, bot, LOG_LEVEL, db, ADMIN_ID
+from services.diarynz import nz_background
 from handlers import auth, school, vip, admin, common, parents
 from middlewares import ChannelSubscriptionMiddleware, MetricsMiddleware
 from services.background import (
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 async def supervised(name: str, task_fn):
     """Тримає фонову задачу живою: якщо впала — алерт адміну і перезапуск.
     Без цього виняток поза per-user try/except назавжди вбиває задачу."""
+    nz_background.set(True)   # запити цієї задачі йдуть під темпом NZ_BG_RPS
     while True:
         try:
             await task_fn()
