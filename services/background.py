@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 
 LESSON_TIMES = ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00"]
 LEAD_MIN = 5
+# Скільки разів качати розклад перед уроком, шукаючи посилання. Раніше —
+# щохвилини всі LEAD_MIN хвилин, а в школах без онлайну посилання не з'являється
+# ніколи: ~20k сторінок/добу на ~580 юзерів через платний проксі задарма.
+# ponytail: посилання, додане вчителем пізніше за RETRY_BEFORE_MIN, не прийде.
+REMINDER_RETRY_BEFORE_MIN = 2   # друга спроба — за 2 хв до уроку
+REMINDER_TRIES: dict[tuple[int, str], int] = {}
+
+
+def reminder_fetch_due(tries: int, now: datetime.datetime, lesson_dt: datetime.datetime) -> bool:
+    """Чи качати розклад зараз: перша спроба на початку вікна, друга — під кінець."""
+    if tries == 0:
+        return True
+    return tries == 1 and now >= lesson_dt - datetime.timedelta(minutes=REMINDER_RETRY_BEFORE_MIN)
 DIGEST_HOUR = 7
 DIGEST_MINUTE = 30
 DIGEST_ACTIVE_DAYS = 14  # кого вважаємо живим і варто скрапити щоранку
@@ -32,6 +45,20 @@ IDLE_SLEEP_SEC = 5 * 60
 BACKUP_DIR = "backups"
 BACKUP_KEEP = 7
 WEEKLY_WRAPPED_POLL_SEC = 3600
+
+# Перевірка оцінок — головний споживач трафіку платного проксі (сторінка
+# новин кожного VIP). Раз на 10 хв цілодобово = ~83k сторінок/добу на 577 VIP.
+# Учителі ставлять оцінки вдень і ввечері, тож частіше лише в буденний день.
+GRADES_FROM_HOUR, GRADES_TO_HOUR = 7, 21
+GRADES_ACTIVE_SEC = 20 * 60      # будні 7:00–21:00
+GRADES_IDLE_SEC = 2 * 3600       # ніч і вихідні
+
+
+def grades_check_interval(now: datetime.datetime) -> int:
+    """Інтервал між проходами перевірки оцінок (від старту до старту)."""
+    if is_school_time(now, GRADES_FROM_HOUR, GRADES_TO_HOUR):
+        return GRADES_ACTIVE_SEC
+    return GRADES_IDLE_SEC
 
 
 def weekly_wrapped_week_key(now: datetime.datetime | None = None) -> str | None:
@@ -99,7 +126,7 @@ async def _check_lessons_nz(user_id: int, login: str, enc_password: str):
     try:
         now = datetime.datetime.now(KYIV_TZ)
 
-        target_idx = target_time = target_key = None
+        target_idx = target_time = target_key = target_dt = None
         for idx, lesson_time in enumerate(LESSON_TIMES, start=1):
             lesson_dt = build_dt_for_today(lesson_time, now)
             notify_dt = lesson_dt - datetime.timedelta(minutes=LEAD_MIN)
@@ -108,11 +135,18 @@ async def _check_lessons_nz(user_id: int, login: str, enc_password: str):
             if notify_dt <= now < lesson_dt:
                 key = f"nz|{now.date().isoformat()}|{lesson_time}"
                 if (user_id, key) not in SENT_REMINDERS:
-                    target_idx, target_time, target_key = idx, lesson_time, key
+                    target_idx, target_time, target_key, target_dt = idx, lesson_time, key, lesson_dt
                 break
 
         if target_idx is None:
             return
+
+        tries = REMINDER_TRIES.get((user_id, target_key), 0)
+        if not reminder_fetch_due(tries, now, target_dt):
+            return
+        # рахуємо спробу до запиту: впала з помилкою — теж спроба, інакше
+        # збій щохвилини повертав би той самий шквал
+        REMINDER_TRIES[(user_id, target_key)] = tries + 1
 
         password = fernet.decrypt(enc_password.encode()).decode()
         async with BG_SEMAPHORE:
@@ -132,10 +166,11 @@ async def _check_lessons_nz(user_id: int, login: str, enc_password: str):
 
         lesson_name = lessons_list[target_idx - 1]
         if not has_conf_link(lesson_name):
-            return  # посилання ще нема — перевіримо наступної хвилини
+            return  # посилання ще нема — друга спроба ближче до уроку
 
+        minutes_left = max(1, math.ceil((target_dt - now).total_seconds() / 60))
         text = (
-            f"🔔 Нагадування: через {LEAD_MIN} хвилин починається "
+            f"🔔 Нагадування: через {minutes_left} хв починається "
             f"<b>{lesson_name}</b> о <b>{target_time}</b>."
         )
         if await safe_send(user_id, text, parse_mode="HTML", disable_web_page_preview=False):
@@ -151,6 +186,7 @@ async def check_grades():
             await asyncio.sleep(60 * 10)
             continue
 
+        started = time.monotonic()
         users = db.get_users_with_grades_notify()  # (user_id, login, enc_password, notify_self)
         for user_id, login, enc_password, notify_self in users:
             if nz_blocked():
@@ -213,7 +249,10 @@ async def check_grades():
             except Exception:
                 logger.exception("Grade notification check failed for user_id=%s", user_id)
 
-        await asyncio.sleep(60 * 10)
+        # спимо шматками: о 7:00 інтервал стає коротким, і прохід стартує
+        # одразу, а не наприкінці двогодинної нічної паузи
+        while time.monotonic() - started < grades_check_interval(datetime.datetime.now(KYIV_TZ)):
+            await asyncio.sleep(60)
 
 
 async def memory_cleaner_task():
@@ -237,6 +276,8 @@ async def memory_cleaner_task():
             if len(item[1].split("|")) < 2 or item[1].split("|")[1] != today
         }
         SENT_REMINDERS.difference_update(stale)
+        for item in [k for k in REMINDER_TRIES if k[1].split("|")[1:2] != [today]]:
+            REMINDER_TRIES.pop(item, None)
 
         # 3. Рейт-ліміти, старші за годину (інакше словник росте безмежно)
         cutoff = time.time() - 3600
