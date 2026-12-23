@@ -92,7 +92,8 @@ class DataBaseTests(unittest.TestCase):
         self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))
         self.db.set_weekly_wrapped_status(1, "2026-09-25", "no_grades", "empty")
 
-        self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))
+        self.assertFalse(self.db.try_claim_weekly_wrapped(1, "2026-09-25"))   # не щогодини
+        self.assertTrue(self.db.try_claim_weekly_wrapped(1, "2026-09-25", no_grades_after=0))
 
     def test_weekly_wrapped_does_not_retry_bad_credentials(self):
         # невірний пароль щогодини = шквал невдалих логінів на nz.ua

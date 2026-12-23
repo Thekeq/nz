@@ -503,8 +503,12 @@ class DataBase:
             ).fetchall()
         return {cmd[len("funnel:"):]: int(n or 0) for cmd, n in rows}
 
-    def try_claim_weekly_wrapped(self, user_id: int, week_key: str, stale_after: int = 3600) -> bool:
-        """Claim one user's weekly Wrapped attempt without creating duplicates."""
+    def try_claim_weekly_wrapped(self, user_id: int, week_key: str, stale_after: int = 3600,
+                                 no_grades_after: int = 24 * 3600) -> bool:
+        """Claim one user's weekly Wrapped attempt without creating duplicates.
+
+        no_grades повторюємо раз на добу, а не щогодини: на канікулах оцінок
+        немає майже ні в кого, і щогодинний обхід усіх з'їдав трафік проксі."""
         with self.connection:
             cur = self.connection.execute(
                 """
@@ -520,8 +524,12 @@ class DataBase:
                     weekly_wrapped_sends.status <> 'processing'
                     OR weekly_wrapped_sends.updated_at < strftime('%s','now') - ?
                   )
+                  AND (
+                    weekly_wrapped_sends.status <> 'no_grades'
+                    OR weekly_wrapped_sends.updated_at <= strftime('%s','now') - ?
+                  )
                 """,
-                (user_id, week_key, stale_after)
+                (user_id, week_key, stale_after, no_grades_after)
             )
             return cur.rowcount == 1
 

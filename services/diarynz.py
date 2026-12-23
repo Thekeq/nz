@@ -9,11 +9,13 @@ import contextvars
 import functools
 import inspect
 import time
+import zlib
 from contextlib import contextmanager
 from concurrent.futures import Future
 from collections import Counter, defaultdict
 from urllib.parse import urljoin
 import hashlib
+import pytz
 import requests
 from curl_cffi import requests as curl_requests, CurlOpt
 from bs4 import BeautifulSoup
@@ -343,7 +345,79 @@ def _release_scraper(user_id: int | None, scraper, keep: bool):
     scraper.close()
 
 
+# Сторінка щоденника містить увесь тиждень: розклад, ДЗ і посилання, тож після
+# уроків кнопки «сьогодні/завтра/день/ДЗ» обслуговує одне завантаження.
+# До 15:00 кешу немає навмисно: учитель може додати посилання на онлайн-урок
+# будь-якої хвилини, і застаріла сторінка коштувала б учню уроку.
+DIARY_URL = "https://nz.ua/schedule/diary"
+DIARY_CACHE_FROM_HOUR = 15
+DIARY_CACHE_TTL = 10 * 60
+_PAGE_CACHE_MAX = 200            # сторінки стиснуті: на VPS 1 ГБ RAM
+_KYIV_TZ = pytz.timezone("Europe/Kiev")
+_PAGE_CACHE: dict[tuple, tuple[float, bytes]] = {}
+
+# Оцінки неактивних семестрів майже не змінюються, а коштують двох запитів кожен
+PAST_SEMESTER_TTL = 24 * 3600
+_PAST_SEMESTER_MAX = 2000
+_PAST_SEMESTER_CACHE: dict[tuple, tuple[float, dict]] = {}
+_DATA_CACHE_LOCK = threading.Lock()
+
+
+def _account_key(login: str, password: str) -> str:
+    """Частина ключа кешу: інший акаунт або новий пароль не отримає чужих даних
+    і не «пройде» перевірку входу на закешованій сторінці."""
+    return hashlib.sha256(f"{login}\0{password}".encode()).hexdigest()
+
+
+def _diary_cache_active(now: datetime.datetime | None = None) -> bool:
+    # після півночі знову False, тож «сьогодні» не переживе зміну дати
+    return (now or datetime.datetime.now(_KYIV_TZ)).hour >= DIARY_CACHE_FROM_HOUR
+
+
+def _cache_put(cache: dict, limit: int, key: tuple, value):
+    with _DATA_CACHE_LOCK:
+        cache.pop(key, None)
+        cache[key] = (time.time(), value)
+        while len(cache) > limit:
+            cache.pop(next(iter(cache)))   # dict тримає порядок: перший — найстаріший
+
+
+def _cache_get(cache: dict, ttl: int, key: tuple):
+    with _DATA_CACHE_LOCK:
+        item = cache.get(key)
+    return item[1] if item and time.time() - item[0] < ttl else None
+
+
+def _cached_page(user_id: int | None, account: str, url: str) -> BeautifulSoup | None:
+    if user_id is None or not _diary_cache_active():
+        return None
+    page = _cache_get(_PAGE_CACHE, DIARY_CACHE_TTL, (user_id, account, url))
+    return BeautifulSoup(zlib.decompress(page).decode(), "html.parser") if page else None
+
+
+def _store_page(user_id: int | None, account: str, url: str, soup: BeautifulSoup):
+    # без .diary-item це помилка сайту чи форма входу — таке не запам'ятовуємо
+    if user_id is not None and _diary_cache_active() and soup.select_one(".diary-item"):
+        _cache_put(_PAGE_CACHE, _PAGE_CACHE_MAX, (user_id, account, url), zlib.compress(str(soup).encode()))
+
+
+def _forget_user_data(user_id: int):
+    with _DATA_CACHE_LOCK:
+        for cache in (_PAGE_CACHE, _PAST_SEMESTER_CACHE):
+            for key in [k for k in cache if k[0] == user_id]:
+                del cache[key]
+
+
+def _drop_expired_data():
+    now = time.time()
+    with _DATA_CACHE_LOCK:
+        for cache, ttl in ((_PAGE_CACHE, DIARY_CACHE_TTL), (_PAST_SEMESTER_CACHE, PAST_SEMESTER_TTL)):
+            for key in [k for k, item in cache.items() if now - item[0] >= ttl]:
+                del cache[key]
+
+
 def clear_user_session_cache(user_id: int):
+    _forget_user_data(user_id)
     with _SESSION_LOCKS_GUARD:
         item = _SCRAPER_CACHE.pop(user_id, None)
     if item:
@@ -354,6 +428,7 @@ def clear_user_session_cache(user_id: int):
 
 
 def cleanup_session_cache(max_idle: int = _SCRAPER_CACHE_TTL):
+    _drop_expired_data()
     now = time.time()
     expired = []
     with _SESSION_LOCKS_GUARD:
@@ -600,6 +675,87 @@ def _open_authorized_page(
     return resp, soup
 
 
+def _schedule_date(text: str) -> str:
+    match = re.search(r'(\d{1,2}\s+[а-яіїє]+)', text)
+    return match.group(1) if match else ""
+
+
+def _schedule_link(box) -> str | None:
+    btn = box.select_one("a.btn.btn-success")
+    if btn:
+        return btn.get("href")
+    link = box.select_one(".diary-lesson-text a")
+    href = link.get("href") if link else None
+    return href if href and "nz.ua" not in href else None
+
+
+def _schedule_lessons(item) -> list[dict]:
+    lessons = []
+    for box in item.select(".diary-box"):
+        subject_tag = box.select_one(".diary-item__label")
+        time_tag = box.select_one(".diary-item__time")
+        lessons.append({
+            "subject": subject_tag.get_text(strip=True) if subject_tag else "——",
+            "time": " - ".join(t.strip() for t in time_tag.stripped_strings) if time_tag else None,
+            "meet": _schedule_link(box),
+        })
+    return lessons
+
+
+def _collect_schedule(soup: BeautifulSoup, days: list[str]) -> dict[str, list[dict]]:
+    """Парсить розклад зі сторінки щоденника у {«Сьогодні — 19 листопада»: [...]}."""
+    schedule_by_day = {}
+    for item in soup.select(".diary-item"):
+        title_tag = item.select_one(".diary-item__title")
+        if not title_tag:
+            continue
+        title_text = title_tag.get_text(strip=True).lower()
+
+        if "сьогодні" in title_text or "сегодня" in title_text:
+            base_name = "сьогодні"
+        elif "завтра" in title_text:
+            base_name = "завтра"
+        else:
+            base_name = title_text.split(",")[0].strip()
+
+        if base_name not in days:
+            continue
+
+        date_part = _schedule_date(title_text)
+        name = base_name.capitalize()
+        schedule_by_day[f"{name} — {date_part}" if date_part else name] = _schedule_lessons(item)
+    return schedule_by_day
+
+
+def _next_page_url(soup: BeautifulSoup, schedule: dict, days: list[str]) -> str | None:
+    """Адреса наступного тижня, якщо просили «завтра», а на цій сторінці його нема."""
+    if "завтра" not in days or any(k.lower().startswith("завтра") for k in schedule):
+        return None
+    link = soup.select_one("a.pnl-next.diary-link")
+    href = link.get("href") if link else None
+    return urljoin(BASE, href) if href else None
+
+
+def _add_tomorrow(schedule: dict, next_soup: BeautifulSoup):
+    item = next_soup.select_one(".diary-item")
+    if not item:
+        return
+    title_tag = item.select_one(".diary-item__title")
+    date_part = _schedule_date(title_tag.get_text(strip=True).lower()) if title_tag else ""
+    schedule[f"Завтра — {date_part}" if date_part else "Завтра"] = _schedule_lessons(item)
+
+
+def _fetch_diary(scraper, user_id, login, password, db, fernet) -> BeautifulSoup | None:
+    """Свіжа сторінка щоденника (і в кеш, якщо він зараз діє); None — нема CSRF."""
+    _, soup = _open_authorized_page(
+        scraper, user_id, login, password, db=db, fernet=fernet, url=DIARY_URL
+    )
+    soup = _ensure_current_semester(scraper, soup, DIARY_URL)
+    if soup is not None:
+        _store_page(user_id, _account_key(login, password), DIARY_URL, soup)
+    return soup
+
+
 @_dedupe_call
 @_with_user_session_lock
 def get_schedule_data(
@@ -611,103 +767,38 @@ def get_schedule_data(
         fernet=None,
 ) -> dict[str, list[dict]] | None:
     """{«Сьогодні — 19 листопада»: [{subject, time, meet}, ...]}; None — сайт не віддав CSRF."""
+    if days is None:
+        days = ["сьогодні", "завтра"]
+    account = _account_key(login, password)
+
+    soup = _cached_page(user_id, account, DIARY_URL)
+    if soup is not None:
+        schedule = _collect_schedule(soup, days)
+        next_url = _next_page_url(soup, schedule, days)
+        if not next_url:
+            return schedule
+        next_soup = _cached_page(user_id, account, next_url)
+        if next_soup is not None:
+            _add_tomorrow(schedule, next_soup)
+            return schedule
+        # наступного тижня в кеші нема — йдемо звичайним шляхом за обома
+
     scraper, cached_scraper = _get_scraper(user_id)
     _record_nz_event(db, "memory_hit" if cached_scraper else "memory_miss")
     try:
-        _, soup = _open_authorized_page(
-            scraper, user_id, login, password, db=db, fernet=fernet, url="https://nz.ua/schedule/diary"
-        )
-
-        soup = _ensure_current_semester(scraper, soup, f"{BASE}/schedule/diary")
+        soup = _fetch_diary(scraper, user_id, login, password, db, fernet)
         if soup is None:
             return None
 
-        diary_items = soup.select(".diary-item")
-        if days is None:
-            days = ["сьогодні", "завтра"]
-        schedule_by_day = {}
-
-        def extract_date_text(txt):
-            match = re.search(r'(\d{1,2}\s+[а-яіїє]+)', txt)
-            return match.group(1) if match else ""
-
-        def pick_best_link(box_element):
-            btn = box_element.select_one("a.btn.btn-success")
-            if btn: return btn.get("href")
-            link_in_text = box_element.select_one(".diary-lesson-text a")
-            if link_in_text:
-                href = link_in_text.get("href")
-                if href and "nz.ua" not in href: return href
-            return None
-
-        # --- ПАРСИНГ ---
-        for item in diary_items:
-            title_tag = item.select_one(".diary-item__title")
-            if not title_tag: continue
-            title_text = title_tag.get_text(strip=True).lower()
-
-            if "сьогодні" in title_text or "сегодня" in title_text:
-                base_name = "сьогодні"
-            elif "завтра" in title_text:
-                base_name = "завтра"
-            else:
-                base_name = title_text.split(",")[0].strip()
-
-            if base_name not in days: continue
-
-            date_part = extract_date_text(title_text)
-            display_name = f"{base_name.capitalize()} — {date_part}" if date_part else base_name.capitalize()
-
-            schedule_by_day[display_name] = []
-
-            for box in item.select(".diary-box"):
-                subject_tag = box.select_one(".diary-item__label")
-                time_tag = box.select_one(".diary-item__time")
-
-                time = " - ".join(t.strip() for t in time_tag.stripped_strings) if time_tag else None
-                meet_link = pick_best_link(box)
-                subject = subject_tag.get_text(strip=True) if subject_tag else "——"
-
-                schedule_by_day[display_name].append({
-                    "subject": subject,
-                    "time": time,
-                    "meet": meet_link
-                })
-
-        # --- БЛОК ЗАВТРА (ПАГІНАЦІЯ) ---
-        if "завтра" in days:
-            has_tomorrow = any(k.lower().startswith("завтра") for k in schedule_by_day.keys())
-            if not has_tomorrow:
-                next_link_tag = soup.select_one("a.pnl-next.diary-link")
-                href = next_link_tag.get("href") if next_link_tag else None
-                if href:
-                    next_url = urljoin("https://nz.ua", href)
-                    next_resp = scraper.get(next_url, timeout=10)
-                    next_soup = BeautifulSoup(next_resp.text, "html.parser")
-                    next_items = next_soup.select(".diary-item")
-                    if next_items:
-                        item = next_items[0]
-                        title_tag = item.select_one(".diary-item__title")
-                        display_name_next = "Завтра"
-                        if title_tag:
-                            next_text = title_tag.get_text(strip=True).lower()
-                            date_part = extract_date_text(next_text)
-                            if date_part: display_name_next = f"Завтра — {date_part}"
-
-                        schedule_by_day[display_name_next] = []
-                        for box in item.select(".diary-box"):
-                            subject_tag = box.select_one(".diary-item__label")
-                            time_tag = box.select_one(".diary-item__time")
-                            time = " - ".join(t.strip() for t in time_tag.stripped_strings) if time_tag else None
-                            meet_link = pick_best_link(box)
-                            subject = subject_tag.get_text(strip=True) if subject_tag else "——"
-                            schedule_by_day[display_name_next].append({
-                                "subject": subject, "time": time, "meet": meet_link
-                            })
-
-        return schedule_by_day
-    except Exception as e:
-        raise e
+        schedule = _collect_schedule(soup, days)
+        next_url = _next_page_url(soup, schedule, days)
+        if next_url:
+            next_resp = scraper.get(next_url, timeout=10)
+            _raise_if_blocked(next_resp)
+            next_soup = BeautifulSoup(next_resp.text, "html.parser")
+            _store_page(user_id, account, next_url, next_soup)
+            _add_tomorrow(schedule, next_soup)
+        return schedule
     finally:
         _release_scraper(user_id, scraper, keep=user_id is not None)
 
@@ -861,24 +952,43 @@ def get_homework_data(
         fernet=None,
 ) -> dict[str, list[dict]] | None:
     """{день: [{subject, hw, link}, ...]}; None — сайт не віддав CSRF."""
+    if days is None:
+        days = ["сьогодні"]
+
+    soup = _cached_page(user_id, _account_key(login, password), DIARY_URL)
+    if soup is not None:
+        return _collect_homework(soup, days)
+
     scraper, cached_scraper = _get_scraper(user_id)
     _record_nz_event(db, "memory_hit" if cached_scraper else "memory_miss")
     try:
-        _, soup = _open_authorized_page(
-            scraper, user_id, login, password, db=db, fernet=fernet, url="https://nz.ua/schedule/diary"
-        )
-        soup = _ensure_current_semester(scraper, soup, f"{BASE}/schedule/diary")
-        if soup is None:
-            return None
-
-        if days is None:
-            days = ["сьогодні"]
-
-        return _collect_homework(soup, days)
-    except Exception as e:
-        raise e
+        soup = _fetch_diary(scraper, user_id, login, password, db, fernet)
+        return None if soup is None else _collect_homework(soup, days)
     finally:
         _release_scraper(user_id, scraper, keep=user_id is not None)
+
+
+@_dedupe_call
+@_with_user_session_lock
+def get_day_digest(
+        login: str,
+        password: str,
+        user_id: int | None = None,
+        db=None,
+        fernet=None,
+) -> tuple[str, str]:
+    """(розклад, ДЗ) на сьогодні текстом — з одного завантаження щоденника."""
+    scraper, cached_scraper = _get_scraper(user_id)
+    _record_nz_event(db, "memory_hit" if cached_scraper else "memory_miss")
+    try:
+        soup = _fetch_diary(scraper, user_id, login, password, db, fernet)
+    finally:
+        _release_scraper(user_id, scraper, keep=user_id is not None)
+    if soup is None:
+        return format_schedule(None), ""
+
+    days = ["сьогодні"]
+    return format_schedule(_collect_schedule(soup, days)), format_homework(_collect_homework(soup, days))
 
 
 def format_homework(homework_by_day: dict[str, list[dict]] | None) -> str:
@@ -918,6 +1028,28 @@ def get_diary_homework(
     return format_homework(data)
 
 
+def _parse_semester_grades(soup: BeautifulSoup) -> dict[str, list[int]]:
+    """{предмет: [оцінки]} з таблиці виписки; порожньо, якщо таблиці нема."""
+    grades = defaultdict(list)
+    for tr in soup.select("table.marks-report tbody tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 3:
+            continue
+        nums = [int(n) for n in re.findall(r"\b\d{1,2}\b", tds[2].get_text(" ", strip=True))]
+        if nums:
+            grades[tds[1].get_text(strip=True)].extend(nums)
+    return dict(grades)
+
+
+def _semester_csrf(soup: BeautifulSoup, scraper) -> str | None:
+    """Токен форми зміни семестру (може відрізнятися від загального)."""
+    form = soup.find("form", {"id": "semester-select-form"})
+    csrf_input = form.find("input", {"name": "_csrf"}) if form else None
+    if csrf_input and csrf_input.get("value"):
+        return csrf_input["value"]
+    return _extract_csrf(soup, scraper)
+
+
 @_dedupe_call
 @_with_user_session_lock
 def get_grades_data(
@@ -938,11 +1070,18 @@ def get_grades_data(
     try:
         # --- 1. ПОЛУЧАЕМ СПИСОК СЕМЕСТРОВ ---
         grades_url = "https://nz.ua/schedule/grades-statement"
+        params = None
+        if days_back is not None:
+            now = datetime.datetime.now()
+            params = {
+                "date_from": (now - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d"),
+                "date_to": now.strftime("%Y-%m-%d"),
+            }
 
         _, soup = _open_authorized_page(
-            scraper, user_id, login, password, db=db, fernet=fernet, url=grades_url
+            scraper, user_id, login, password, db=db, fernet=fernet, url=grades_url, params=params
         )
-        soup = _ensure_current_semester(scraper, soup, grades_url)
+        soup = _ensure_current_semester(scraper, soup, grades_url, params)
         if soup is None:
             return {"error": "Не удалось получить CSRF токен."}
 
@@ -979,67 +1118,60 @@ def get_grades_data(
         if not semester_options:
             semester_options = [(selected_option["value"], "Поточний семестр")]
 
-        # --- 3. СБОР ОЦЕНОК ПО ВСЕМ СЕМЕСТРАМ ---
-
-        # Храним и общий список, и разбивку по семестрам, чтобы показать
-        # пользователю каждую оценку отдельно.
-        all_grades_data = defaultdict(list)
-        semester_grades_data = []
-
-        # Ищем CSRF токен конкретно для формы смены семестра (он может отличаться)
-        semester_form = soup.find("form", {"id": "semester-select-form"})
-        semester_csrf = _extract_csrf(soup, scraper)
-        if semester_form:
-            csrf_input = semester_form.find("input", {"name": "_csrf"})
-            if csrf_input:
-                semester_csrf = csrf_input["value"]
-        if not semester_csrf:
-            return {"error": "Не удалось получить CSRF токен."}
-
+        # --- 3. СБОР ОЦЕНОК ПО СЕМЕСТРАМ ---
         original_semester_id = _selected_semester_id(select_box)
+        if days_back is not None and original_semester_id:
+            # Wrapped бере останні ≤7 днів — це завжди поточний семестр,
+            # який уже на відкритій сторінці
+            semester_options = [o for o in semester_options if o[0] == original_semester_id] or semester_options
 
+        account = _account_key(login, password)
+        semester_grades_data = []
+        semester_csrf = None
+        switched = False
         try:
-            # Проходимся по каждому семестру года (1-й и 2-й)
             for sem_id, semester_label in semester_options:
-                _change_semester(scraper, semester_csrf, sem_id)
-
-                # Загружаем страницу оценок для этого семестра.
-                params = {}
-                if days_back is not None:
-                    now = datetime.datetime.now()
-                    date_to_str = now.strftime("%Y-%m-%d")
-                    date_from_str = (now - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d")
-                    params = {"date_from": date_from_str, "date_to": date_to_str}
-
-                diary_resp = scraper.get(grades_url, params=params, timeout=10)
-                sem_soup = BeautifulSoup(diary_resp.text, "html.parser")
-
-                table = sem_soup.select_one("table.marks-report tbody")
-                semester_data = defaultdict(list)
-                semester_grades_data.append((semester_label, semester_data))
-                if not table:
+                if sem_id == original_semester_id:
+                    # поточний семестр уже завантажено разом зі списком
+                    semester_grades_data.append((semester_label, _parse_semester_grades(soup)))
                     continue
 
-                for tr in table.select("tr"):
-                    tds = tr.find_all("td")
-                    if len(tds) < 3:
-                        continue
+                cache_key = (user_id, account, sem_id)
+                cacheable = user_id is not None and days_back is None
+                cached = _cache_get(_PAST_SEMESTER_CACHE, PAST_SEMESTER_TTL, cache_key) if cacheable else None
+                if cached is not None:
+                    semester_grades_data.append((semester_label, cached))
+                    continue
 
-                    subj = tds[1].get_text(strip=True)
-                    results_text = tds[2].get_text(" ", strip=True)
+                if semester_csrf is None:
+                    semester_csrf = _semester_csrf(soup, scraper)
+                    if not semester_csrf:
+                        return {"error": "Не удалось получить CSRF токен."}
 
-                    nums = re.findall(r"\b\d{1,2}\b", results_text)
-                    nums = [int(n) for n in nums]
+                switched = True
+                _change_semester(scraper, semester_csrf, sem_id)
+                resp = scraper.get(grades_url, params=params, timeout=10)
+                _raise_if_blocked(resp)
+                sem_soup = BeautifulSoup(resp.text, "html.parser")
+                sem_grades = _parse_semester_grades(sem_soup)
+                semester_grades_data.append((semester_label, sem_grades))
 
-                    if nums:
-                        semester_data[subj].extend(nums)
-                        all_grades_data[subj].extend(nums)
+                # запам'ятовуємо лише коли сайт справді показав цей семестр:
+                # інакше збій на добу перетворився б на «оцінок немає»
+                sem_select = sem_soup.find("select", {"id": "personalselectform-semester_id"})
+                if cacheable and sem_select and _selected_semester_id(sem_select) == sem_id:
+                    _cache_put(_PAST_SEMESTER_CACHE, _PAST_SEMESTER_MAX, cache_key, sem_grades)
         finally:
-            if original_semester_id:
+            if switched and original_semester_id:
                 try:
                     _change_semester(scraper, semester_csrf, original_semester_id)
                 except Exception:
                     logger.exception("Failed to restore NZ semester after grades fetch")
+
+        all_grades_data = defaultdict(list)
+        for _, sem_grades in semester_grades_data:
+            for subj, nums in sem_grades.items():
+                all_grades_data[subj].extend(nums)
 
         subjects = {
             subj: {

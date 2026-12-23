@@ -11,7 +11,7 @@ from loader import (db, BG_SEMAPHORE, SENT_REMINDERS, WRAPPED_CACHE, HW_AI_CACHE
     USER_LAST_CALL, KYIV_TZ, fernet, BOT_USERNAME
 )
 from services.diarynz import (cleanup_session_cache, clear_grade_statement_cache, nz_blocked,
-    get_diary_schedule, get_grade_events, get_diary_homework, get_homework_events,
+    get_diary_schedule, get_grade_events, get_day_digest, get_homework_events,
     get_diary_grades, InvalidCredentials, NZBlocked
 )
 from services.digest import has_lessons, has_conf_link, build_digest_text, is_school_time
@@ -384,26 +384,10 @@ async def weekly_wrapped_task():
 async def _fetch_digest_parts(user_id: int, login: str, enc_password: str):
     """Тягне розклад і ДЗ на сьогодні. Повертає (schedule, homework)."""
     password = fernet.decrypt(enc_password.encode()).decode()
-
     async with BG_SEMAPHORE:
-        schedule = await asyncio.to_thread(
-            get_diary_schedule, login, password, days=["сьогодні"], user_id=user_id, db=db, fernet=fernet
+        return await asyncio.to_thread(
+            get_day_digest, login, password, user_id=user_id, db=db, fernet=fernet
         )
-
-    if not has_lessons(schedule):
-        return schedule, ""
-
-    homework = ""
-    try:
-        async with BG_SEMAPHORE:
-            homework = await asyncio.to_thread(
-                get_diary_homework, login, password, days=["сьогодні"], user_id=user_id, db=db, fernet=fernet
-            )
-    except Exception:
-        # розклад важливіший за ДЗ — без нього дайджест все одно корисний
-        logger.exception("Digest homework fetch failed for user_id=%s", user_id)
-
-    return schedule, homework
 
 
 async def send_digest_to(user_id: int, login: str, enc_password: str, is_vip: bool) -> bool:
